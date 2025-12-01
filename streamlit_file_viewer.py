@@ -75,25 +75,64 @@ if uploaded_file.type != "application/pdf":
 
     st.stop()
 
-
 # =====================
 # PDF 手冊搜尋功能
 # =====================
 
 def load_pdf_sections(file_bytes):
-    """拆 PDF → 取出每頁文字 → 拆成段落 → 回傳段落列表 + TF-IDF 向量化器"""
+    """
+    拆 PDF → 逐頁逐行讀取 → 以「結尾是 ？ 或 ? 的行」當作一個段落的開頭，
+    把接下來的說明文字併在一起，直到下一個問句行為止。
+    """
     reader = PyPDF2.PdfReader(file_bytes)
-    sections = []
 
+    # 先把所有行平鋪展開，保留 page 資訊
+    all_lines = []
     for page_num, page in enumerate(reader.pages, start=1):
         text = page.extract_text()
         if not text:
             continue
         for raw in text.split("\n"):
-            para = raw.strip()
-            if len(para) >= 8:
-                sections.append({"page": page_num, "text": para})
+            line = raw.strip()
+            if len(line) < 2:
+                continue
+            all_lines.append({"page": page_num, "text": line})
 
+    sections = []
+    current_section = None
+
+    for item in all_lines:
+        page = item["page"]
+        text = item["text"]
+
+        # 判斷是否為「問句行」（結尾為 ？ 或 ?）
+        is_question_line = text.endswith("？") or text.endswith("?")
+
+        if is_question_line:
+            # 如果之前有累積中的段落，先收起來
+            if current_section is not None:
+                sections.append(current_section)
+
+            # 開一個新的段落，從這個問句開始
+            current_section = {
+                "page": page,      # 以問句所在頁為主
+                "text": text       # 先放標題這行
+            }
+        else:
+            # 普通說明文字：接在目前段落後面
+            if current_section is not None:
+                current_section["text"] += "\n" + text
+            else:
+                # 沒有任何問句就有文字（前言之類），可以選擇：
+                # 1) 忽略 (現在做法)
+                # 2) 或另外存成一個段落
+                pass
+
+    # 迴圈結束後，記得把最後一個段落收起來
+    if current_section is not None:
+        sections.append(current_section)
+
+    # 用整個段落文字做 TF-IDF
     corpus = [s["text"] for s in sections]
     vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(2, 3))
     matrix = vectorizer.fit_transform(corpus)
@@ -112,7 +151,6 @@ def search_manual(query, sections, vectorizer, matrix, top_k=5):
         if sims[i] <= 0:
             continue
         results.append((sections[i], float(sims[i])))
-
     return results
 
 
@@ -122,7 +160,7 @@ def search_manual(query, sections, vectorizer, matrix, top_k=5):
 if mode == "PDF 操作手冊智能搜尋":
     st.subheader("📘 操作手冊智能搜尋")
 
-    with st.spinner("正在處理 PDF..."):
+    with st.spinner("正在處理 PDF 並建立索引..."):
         sections, vectorizer, matrix = load_pdf_sections(uploaded_file)
 
     query = st.text_input("輸入你的問題，例如：解除手機的配對")
@@ -134,7 +172,7 @@ if mode == "PDF 操作手冊智能搜尋":
         st.subheader("搜尋結果")
 
         if not results:
-            st.write("❗ 沒找到相關內容，換別的說法試試看")
+            st.write("❗ 沒找到相關內容，換個說法或關鍵字試試看")
         else:
             for sec, score in results:
                 st.markdown(
